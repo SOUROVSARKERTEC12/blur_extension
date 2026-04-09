@@ -1,0 +1,85 @@
+/* ============================================================
+   Blur Guard — Injected Page Styles
+   Applied by content script to matched text & image elements.
+   ============================================================ */
+
+/* --- Blurred Text Span ------------------------------------ */
+.blur-guard-text {
+  filter: blur(4px);
+  -webkit-filter: blur(4px);
+  transition: filter 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: auto;
+  display: inline;
+  position: relative;
+  border-radius: 3px;
+  background: rgba(120, 120, 120, 0.08);
+}
+
+/* --- Blurred Image / Media -------------------------------- */
+.blur-guard-img {
+  filter: blur(12px);
+  -webkit-filter: blur(12px);
+  transition: filter 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+  pointer-events: auto;
+}
+
+/* --- Hover-to-reveal (2s delay via CSS transition-delay) --- */
+.blur-guard-text:hover {
+  filter: blur(0px);
+  -webkit-filter: blur(0px);
+  transition-delay: 2s;
+  user-select: auto;
+  -webkit-user-select: auto;
+  background: rgba(255, 200, 50, 0.15);
+}
+
+.blur-guard-img:hover {
+  filter: blur(0px);
+  -webkit-filter: blur(0px);
+  transition-delay: 2s;
+}
+
+/* --- When blur is globally disabled ------------------------ */
+.blur-guard-disabled .blur-guard-text,
+.blur-guard-disabled .blur-guard-img {
+  filter: none !important;
+  -webkit-filter: none !important;
+  user-select: auto !important;
+  -webkit-user-select: auto !important;
+  pointer-events: auto !important;
+  background: none !important;
+  transition-delay: 0s !important;
+}
+
+/* --- Deep Blur Mode --------------------------------------- */
+.blur-guard-deep .blur-guard-text {
+  filter: blur(20px) !important;
+  -webkit-filter: blur(20px) !important;
+  background: rgba(60, 60, 60, 0.25) !important;
+}
+
+.blur-guard-deep .blur-guard-img {
+  filter: blur(50px) !important;
+  -webkit-filter: blur(50px) !important;
+}
+
+.blur-guard-deep .blur-guard-text:hover {
+  filter: blur(0px) !important;
+  -webkit-filter: blur(0px) !important;
+  background: rgba(255, 200, 50, 0.15) !important;
+}
+
+.blur-guard-deep .blur-guard-img:hover {
+  filter: blur(0px) !important;
+  -webkit-filter: blur(0px) !important;
+}
+
+/* Deep blur + disabled state: disabled wins */
+.blur-guard-disabled.blur-guard-deep .blur-guard-text,
+.blur-guard-disabled.blur-guard-deep .blur-guard-img {
+  filter: none !important;
+  -webkit-filter: none !important;
+}
+
