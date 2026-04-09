@@ -8,7 +8,6 @@
 </head>
 <body>
   <div class="popup-container">
-    <!-- Header -->
     <header class="popup-header">
       <div class="logo-row">
         <div class="logo-icon">
@@ -29,7 +28,6 @@
       <p class="tagline">Shield your eyes from unwanted content</p>
     </header>
 
-    <!-- Master Controls -->
     <div class="controls-row">
       <div class="toggle-group">
         <label class="toggle-label" for="masterToggle">Enabled</label>
@@ -54,13 +52,12 @@
       </div>
     </div>
 
-    <!-- Input Area -->
     <div class="input-area">
       <input
         type="text"
         id="blurInput"
         class="blur-input"
-        placeholder="Type text to blur…"
+        placeholder="Type text to blur..."
         maxlength="500"
         autocomplete="off"
         spellcheck="false"
@@ -72,17 +69,13 @@
       </button>
     </div>
 
-    <!-- Status Bar -->
     <div class="status-bar">
       <span id="matchCount" class="match-count">0 matches found</span>
       <button id="clearAllBtn" class="clear-btn" title="Remove all rules">Clear All</button>
     </div>
 
-    <!-- Rule List -->
     <div class="rule-list-container">
-      <ul id="ruleList" class="rule-list">
-        <!-- Rules rendered dynamically -->
-      </ul>
+      <ul id="ruleList" class="rule-list"></ul>
       <div id="emptyState" class="empty-state">
         <svg width="40" height="40" viewBox="0 0 40 40" fill="none" opacity="0.3">
           <circle cx="20" cy="20" r="18" stroke="#a78bfa" stroke-width="2" stroke-dasharray="4 4" fill="none" />
@@ -92,10 +85,9 @@
       </div>
     </div>
 
-    <!-- Footer -->
     <footer class="popup-footer">
       <span class="shortcut-hint">Toggle: <kbd>Alt</kbd> + <kbd>B</kbd></span>
-      <span id="domainBadge" class="domain-badge">—</span>
+      <span id="domainBadge" class="domain-badge">-</span>
     </footer>
   </div>
 

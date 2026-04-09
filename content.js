@@ -1,5 +1,5 @@
 /* ============================================================
-   Blur Guard — Content Script
+   Blur Guard - Content Script
    Core engine: DOM traversal, text/image matching, blur
    application, MutationObserver, and message handling.
    ============================================================ */
@@ -8,12 +8,15 @@
   "use strict";
 
   // --- State ---
-  let blurRules = [];          // Array of lowercase strings
-  let originalRules = [];      // Array of original-case strings
+  let blurRules = []; // Array of lowercase strings
+  let originalRules = []; // Array of original-case strings
   let isEnabled = true;
   let isDeepBlur = false;
+  let isPersistRules = true;
   let observer = null;
   let debounceTimer = null;
+  let combinedRuleRegex = null;
+  let ruleSet = new Set();
 
   // Tracking for un-blur
   const BLUR_TEXT_CLASS = "blur-guard-text";
@@ -24,9 +27,20 @@
 
   // Tags to skip when scanning text
   const SKIP_TAGS = new Set([
-    "SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT",
-    "SELECT", "OPTION", "CODE", "PRE", "SVG", "CANVAS",
-    "IFRAME", "OBJECT", "EMBED",
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "TEXTAREA",
+    "INPUT",
+    "SELECT",
+    "OPTION",
+    "CODE",
+    "PRE",
+    "SVG",
+    "CANVAS",
+    "IFRAME",
+    "OBJECT",
+    "EMBED",
   ]);
 
   // --- Utility: Escape special regex characters ---
@@ -55,33 +69,89 @@
     while (current && current !== document.body) {
       if (SKIP_TAGS.has(current.tagName)) return true;
       if (isEditable(current)) return true;
-      // Don't re-process already blurred nodes
       if (current.classList?.contains(BLUR_TEXT_CLASS)) return true;
       current = current.parentElement;
     }
     return false;
   }
 
+  function rebuildRuleMatcher() {
+    ruleSet = new Set(blurRules);
+
+    if (blurRules.length === 0) {
+      combinedRuleRegex = null;
+      return;
+    }
+
+    // Prefer longer matches first (for overlapping rules like "cat" and "caterpillar")
+    const sortedRules = [...ruleSet].sort((a, b) => b.length - a.length);
+    const pattern = sortedRules.map((rule) => escapeRegex(rule)).join("|");
+    combinedRuleRegex = new RegExp(`(${pattern})`, "gi");
+  }
+
+  function updateRules(nextRules, nextOriginalRules = nextRules) {
+    blurRules = (nextRules || []).map((rule) => String(rule).toLowerCase());
+    originalRules = nextOriginalRules || [];
+    rebuildRuleMatcher();
+  }
+
+  function setEnabledState(nextEnabled) {
+    isEnabled = nextEnabled;
+    if (isEnabled) {
+      document.body.classList.remove(DISABLED_CLASS);
+    } else {
+      document.body.classList.add(DISABLED_CLASS);
+    }
+  }
+
+  function setDeepBlurState(nextDeep) {
+    isDeepBlur = nextDeep;
+    if (isDeepBlur) {
+      document.body.classList.add(DEEP_CLASS);
+    } else {
+      document.body.classList.remove(DEEP_CLASS);
+    }
+  }
+
+  async function getRuleStorageArea() {
+    if (!isPersistRules && chrome.storage.session) {
+      return chrome.storage.session;
+    }
+    return chrome.storage.local;
+  }
+
+  async function getRulesForDomain(domain) {
+    const key = `blurGuard_rules_${domain}`;
+    const rulesStore = await getRuleStorageArea();
+    const ruleData = await rulesStore.get([key]);
+    return ruleData[key] || [];
+  }
+
   // ============================================================
   // TEXT BLURRING
   // ============================================================
 
-  /**
-   * Walk a subtree and blur matching text nodes.
-   * @param {Node} root - The root element to scan.
-   * @param {string} ruleText - Lowercase rule text to match.
-   */
-  function blurTextInSubtree(root, ruleText) {
-    if (!root || !ruleText) return;
+  function hasRuleMatch(text) {
+    for (let i = 0; i < blurRules.length; i++) {
+      if (text.includes(blurRules[i])) return true;
+    }
+    return false;
+  }
 
-    const regex = new RegExp(`(${escapeRegex(ruleText)})`, "gi");
+  /**
+   * Walk a subtree once and blur matching text nodes.
+   * @param {Node} root - The root element to scan.
+   */
+  function blurTextInSubtree(root) {
+    if (!root || !combinedRuleRegex || blurRules.length === 0) return;
+
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (shouldSkipNode(node)) return NodeFilter.FILTER_REJECT;
-        if (!node.textContent || !normalizeText(node.textContent.toLowerCase()).includes(ruleText)) {
-          return NodeFilter.FILTER_SKIP;
-        }
-        return NodeFilter.FILTER_ACCEPT;
+        if (!node.textContent) return NodeFilter.FILTER_SKIP;
+
+        const lowered = normalizeText(node.textContent.toLowerCase());
+        return hasRuleMatch(lowered) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
       },
     });
 
@@ -92,29 +162,30 @@
 
     // Process from last to first to avoid offset issues
     for (let i = textNodes.length - 1; i >= 0; i--) {
-      wrapTextNode(textNodes[i], regex, ruleText);
+      wrapTextNode(textNodes[i]);
     }
   }
 
   /**
    * Split a text node and wrap matched portions in blur spans.
    */
-  function wrapTextNode(textNode, regex, ruleText) {
+  function wrapTextNode(textNode) {
     const parent = textNode.parentNode;
-    if (!parent) return;
+    if (!parent || !combinedRuleRegex) return;
 
     const text = textNode.textContent;
-    const parts = text.split(regex);
+    const parts = text.split(combinedRuleRegex);
 
-    if (parts.length <= 1) return; // No match
+    if (parts.length <= 1) return;
 
     const frag = document.createDocumentFragment();
 
     parts.forEach((part) => {
-      if (part.toLowerCase() === ruleText) {
+      const lowerPart = part.toLowerCase();
+      if (ruleSet.has(lowerPart)) {
         const span = document.createElement("span");
         span.className = BLUR_TEXT_CLASS;
-        span.setAttribute(DATA_ATTR, ruleText);
+        span.setAttribute(DATA_ATTR, lowerPart);
         span.textContent = part;
         frag.appendChild(span);
       } else if (part) {
@@ -130,27 +201,37 @@
   // ============================================================
 
   /**
-   * Scan all images (and media) in a subtree for matching attributes.
+   * Scan images/media and likely background-image elements in a subtree.
    */
-  function blurImagesInSubtree(root, ruleText) {
-    if (!root || !ruleText) return;
+  function blurImagesInSubtree(root) {
+    if (!root || blurRules.length === 0) return;
 
-    // --- <img> elements ---
-    const imgs = root.querySelectorAll
-      ? root.querySelectorAll("img, video, picture, svg, [role='img']")
-      : [];
+    const candidates = new Set();
 
-    imgs.forEach((el) => {
-      if (el.classList.contains(BLUR_IMG_CLASS) && el.getAttribute(DATA_ATTR)?.includes(ruleText)) {
-        return; // Already blurred for this rule
-      }
-      if (doesImageMatch(el, ruleText)) {
-        applyImageBlur(el, ruleText);
-      }
+    if (root.nodeType === Node.ELEMENT_NODE) {
+      candidates.add(root);
+    }
+
+    if (root.querySelectorAll) {
+      root
+        .querySelectorAll("img, video, picture, svg, [role='img'], [style*='background-image'], [style*='background:']")
+        .forEach((el) => candidates.add(el));
+    }
+
+    candidates.forEach((el) => {
+      if (!(el instanceof Element)) return;
+
+      blurRules.forEach((ruleText) => {
+        const appliedRules = (el.getAttribute(DATA_ATTR) || "").split(",").filter(Boolean);
+        if (el.classList.contains(BLUR_IMG_CLASS) && appliedRules.includes(ruleText)) {
+          return;
+        }
+
+        if (doesImageMatch(el, ruleText) || doesBackgroundImageMatch(el, ruleText)) {
+          applyImageBlur(el, ruleText);
+        }
+      });
     });
-
-    // --- Elements with CSS background-image ---
-    scanBackgroundImages(root, ruleText);
   }
 
   /**
@@ -159,18 +240,15 @@
   function doesImageMatch(el, ruleText) {
     const targets = [];
 
-    // Standard attributes
     if (el.getAttribute("title")) targets.push(el.getAttribute("title"));
     if (el.getAttribute("alt")) targets.push(el.getAttribute("alt"));
     if (el.getAttribute("aria-label")) targets.push(el.getAttribute("aria-label"));
 
-    // Data attributes
     ["data-caption", "data-title", "data-alt", "data-description"].forEach((attr) => {
       const val = el.getAttribute(attr);
       if (val) targets.push(val);
     });
 
-    // Source filename
     const src = el.getAttribute("src") || el.currentSrc || "";
     if (src) {
       try {
@@ -181,7 +259,6 @@
       }
     }
 
-    // srcset
     const srcset = el.getAttribute("srcset");
     if (srcset) {
       srcset.split(",").forEach((entry) => {
@@ -196,20 +273,17 @@
       });
     }
 
-    // Video poster
     if (el.tagName === "VIDEO") {
       const poster = el.getAttribute("poster");
       if (poster) targets.push(poster.split("/").pop());
     }
 
-    // Figcaption (nearest)
     const figure = el.closest("figure");
     if (figure) {
       const caption = figure.querySelector("figcaption");
       if (caption) targets.push(caption.textContent);
     }
 
-    // SVG <title> and <desc>
     if (el.tagName === "svg" || el.tagName === "SVG") {
       const svgTitle = el.querySelector("title");
       const svgDesc = el.querySelector("desc");
@@ -217,7 +291,6 @@
       if (svgDesc) targets.push(svgDesc.textContent);
     }
 
-    // <picture> → check all <source> elements
     if (el.tagName === "PICTURE") {
       el.querySelectorAll("source").forEach((source) => {
         const sSrcset = source.getAttribute("srcset");
@@ -230,7 +303,6 @@
       });
     }
 
-    // Check parent <picture> if current is <img> inside one
     const parentPicture = el.closest("picture");
     if (parentPicture && parentPicture !== el) {
       parentPicture.querySelectorAll("source").forEach((source) => {
@@ -244,8 +316,40 @@
       });
     }
 
-    // Test any match
     return targets.some((t) => normalizeText(t.toLowerCase()).includes(ruleText));
+  }
+
+  function doesBackgroundImageMatch(el, ruleText) {
+    if (!el || !el.getAttribute) return false;
+
+    const inlineStyle = (el.getAttribute("style") || "").toLowerCase();
+    if (!inlineStyle.includes("background")) return false;
+
+    let bgImage = "";
+    try {
+      bgImage = getComputedStyle(el).backgroundImage;
+    } catch {
+      return false;
+    }
+
+    if (!bgImage || bgImage === "none") return false;
+
+    const textToCheck = [
+      el.getAttribute("title"),
+      el.getAttribute("alt"),
+      el.getAttribute("aria-label"),
+    ].filter(Boolean);
+
+    const urlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
+    if (urlMatch && urlMatch[1]) {
+      try {
+        textToCheck.push(decodeURIComponent(urlMatch[1].split("/").pop().split("?")[0]));
+      } catch {
+        textToCheck.push(urlMatch[1].split("/").pop());
+      }
+    }
+
+    return textToCheck.some((t) => normalizeText(t.toLowerCase()).includes(ruleText));
   }
 
   /**
@@ -261,64 +365,19 @@
     }
   }
 
-  /**
-   * Scan elements with CSS background-image.
-   */
-  function scanBackgroundImages(root, ruleText) {
-    // Only scan direct descendants with common selectors for perf
-    const candidates = root.querySelectorAll
-      ? root.querySelectorAll("[style*='background'], [class]")
-      : [];
-
-    candidates.forEach((el) => {
-      if (el.classList.contains(BLUR_IMG_CLASS)) return;
-
-      let bgImage = "";
-      try {
-        bgImage = getComputedStyle(el).backgroundImage;
-      } catch {
-        return;
-      }
-
-      if (!bgImage || bgImage === "none") return;
-
-      // Check associated text attributes
-      const textToCheck = [
-        el.getAttribute("title"),
-        el.getAttribute("alt"),
-        el.getAttribute("aria-label"),
-      ].filter(Boolean);
-
-      // Also extract filename from background url
-      const urlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
-      if (urlMatch && urlMatch[1]) {
-        try {
-          textToCheck.push(decodeURIComponent(urlMatch[1].split("/").pop().split("?")[0]));
-        } catch {
-          textToCheck.push(urlMatch[1].split("/").pop());
-        }
-      }
-
-      if (textToCheck.some((t) => normalizeText(t.toLowerCase()).includes(ruleText))) {
-        applyImageBlur(el, ruleText);
-      }
-    });
-  }
-
   // ============================================================
   // SHADOW DOM TRAVERSAL
   // ============================================================
 
-  function scanShadowRoots(root, ruleText) {
+  function scanShadowRoots(root) {
     if (!root.querySelectorAll) return;
 
     const allElements = root.querySelectorAll("*");
     allElements.forEach((el) => {
       if (el.shadowRoot) {
-        // Open shadow root — we can access it
-        blurTextInSubtree(el.shadowRoot, ruleText);
-        blurImagesInSubtree(el.shadowRoot, ruleText);
-        scanShadowRoots(el.shadowRoot, ruleText); // Recursive
+        blurTextInSubtree(el.shadowRoot);
+        blurImagesInSubtree(el.shadowRoot);
+        scanShadowRoots(el.shadowRoot);
       }
     });
   }
@@ -328,29 +387,25 @@
   // ============================================================
 
   /**
-   * Run a full scan of the document for all rules.
+   * Run a full scan once for all rules.
    */
   function fullScan() {
-    if (!isEnabled) return;
+    if (!isEnabled || blurRules.length === 0) return;
 
-    blurRules.forEach((ruleText) => {
-      blurTextInSubtree(document.body, ruleText);
-      blurImagesInSubtree(document.body, ruleText);
-      scanShadowRoots(document.body, ruleText);
-    });
+    blurTextInSubtree(document.body);
+    blurImagesInSubtree(document.body);
+    scanShadowRoots(document.body);
   }
 
   /**
    * Scan a specific subtree for all rules.
    */
   function scanSubtree(root) {
-    if (!isEnabled || !root) return;
+    if (!isEnabled || !root || blurRules.length === 0) return;
 
-    blurRules.forEach((ruleText) => {
-      blurTextInSubtree(root, ruleText);
-      blurImagesInSubtree(root, ruleText);
-      scanShadowRoots(root, ruleText);
-    });
+    blurTextInSubtree(root);
+    blurImagesInSubtree(root);
+    scanShadowRoots(root);
   }
 
   // ============================================================
@@ -363,7 +418,6 @@
   function unblurRule(ruleText) {
     const lowerRule = ruleText.toLowerCase();
 
-    // --- Un-blur text spans ---
     const blurredSpans = document.querySelectorAll(
       `.${BLUR_TEXT_CLASS}[${DATA_ATTR}="${CSS.escape(lowerRule)}"]`
     );
@@ -372,15 +426,11 @@
       const parent = span.parentNode;
       if (!parent) return;
 
-      // Replace span with its text content
       const textNode = document.createTextNode(span.textContent);
       parent.replaceChild(textNode, span);
-
-      // Merge adjacent text nodes
       parent.normalize();
     });
 
-    // --- Un-blur images ---
     const blurredImages = document.querySelectorAll(`.${BLUR_IMG_CLASS}[${DATA_ATTR}]`);
     blurredImages.forEach((el) => {
       const rulesStr = el.getAttribute(DATA_ATTR) || "";
@@ -396,10 +446,9 @@
   }
 
   /**
-   * Remove all blurs.
+   * Remove all blurs and restore plain nodes.
    */
   function clearAllBlurs() {
-    // Un-blur text
     document.querySelectorAll(`.${BLUR_TEXT_CLASS}`).forEach((span) => {
       const parent = span.parentNode;
       if (!parent) return;
@@ -408,7 +457,6 @@
       parent.normalize();
     });
 
-    // Un-blur images
     document.querySelectorAll(`.${BLUR_IMG_CLASS}`).forEach((el) => {
       el.classList.remove(BLUR_IMG_CLASS);
       el.removeAttribute(DATA_ATTR);
@@ -426,9 +474,7 @@
       const textMatches = document.querySelectorAll(
         `.${BLUR_TEXT_CLASS}[${DATA_ATTR}="${CSS.escape(ruleText)}"]`
       ).length;
-      const imgMatches = document.querySelectorAll(`.${BLUR_IMG_CLASS}`).length;
 
-      // Count images that have this specific rule
       let imgCount = 0;
       document.querySelectorAll(`.${BLUR_IMG_CLASS}[${DATA_ATTR}]`).forEach((el) => {
         const rulesStr = el.getAttribute(DATA_ATTR) || "";
@@ -451,26 +497,22 @@
     observer = new MutationObserver((mutations) => {
       if (!isEnabled) return;
 
-      // Debounce to batch rapid DOM changes
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         const addedNodes = new Set();
 
         mutations.forEach((mutation) => {
-          // New nodes added
           mutation.addedNodes.forEach((node) => {
             if (node.nodeType === Node.ELEMENT_NODE && !node.classList?.contains(BLUR_TEXT_CLASS)) {
               addedNodes.add(node);
             }
           });
 
-          // Character data changed
           if (mutation.type === "characterData" && mutation.target.parentElement) {
             addedNodes.add(mutation.target.parentElement);
           }
         });
 
-        // Scan only new/changed nodes
         addedNodes.forEach((node) => {
           if (document.body.contains(node)) {
             scanSubtree(node);
@@ -494,19 +536,15 @@
   let urlPollInterval = null;
 
   function setupSPADetection() {
-    // popstate (back/forward)
     window.addEventListener("popstate", () => {
       handleNavigation();
     });
 
-    // hashchange
     window.addEventListener("hashchange", () => {
       handleNavigation();
     });
 
-    // URL polling — reliably catches ALL navigation in SPAs
-    // pushState/replaceState intercepts don't work from content script
-    // isolated world, so we poll instead
+    // Content scripts cannot reliably intercept page-level history methods in isolated world.
     urlPollInterval = setInterval(() => {
       if (location.href !== lastUrl) {
         lastUrl = location.href;
@@ -515,14 +553,9 @@
     }, 500);
   }
 
-  /**
-   * Handle a detected navigation event.
-   * Clears old blurs and re-scans the new page content.
-   */
   function handleNavigation() {
     lastUrl = location.href;
 
-    // Wait for the new DOM content to render
     setTimeout(() => {
       clearAllBlurs();
       if (isEnabled && blurRules.length > 0) {
@@ -538,25 +571,10 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     switch (msg.action) {
       case "INIT_RULES": {
-        blurRules = (msg.rules || []).map((r) => r.toLowerCase());
-        originalRules = msg.rules || [];
-        isEnabled = msg.enabled !== false;
+        updateRules(msg.rules || [], msg.rules || []);
+        setEnabledState(msg.enabled !== false);
+        setDeepBlurState(msg.deep === true);
 
-        if (isEnabled) {
-          document.body.classList.remove(DISABLED_CLASS);
-        } else {
-          document.body.classList.add(DISABLED_CLASS);
-        }
-
-        // Apply deep blur state
-        isDeepBlur = msg.deep === true;
-        if (isDeepBlur) {
-          document.body.classList.add(DEEP_CLASS);
-        } else {
-          document.body.classList.remove(DEEP_CLASS);
-        }
-
-        // Clear existing and re-scan
         clearAllBlurs();
         if (isEnabled && blurRules.length > 0) {
           fullScan();
@@ -567,41 +585,47 @@
       }
 
       case "ADD_RULE": {
-        const newRule = msg.text.toLowerCase();
-        if (!blurRules.includes(newRule)) {
-          blurRules.push(newRule);
-          originalRules.push(msg.text);
+        const newRule = String(msg.text || "").toLowerCase();
+        if (newRule && !blurRules.includes(newRule)) {
+          const nextOriginalRules = [...originalRules, msg.text];
+          updateRules([...blurRules, newRule], nextOriginalRules);
         }
 
         if (isEnabled) {
-          blurTextInSubtree(document.body, newRule);
-          blurImagesInSubtree(document.body, newRule);
-          scanShadowRoots(document.body, newRule);
+          blurTextInSubtree(document.body);
+          blurImagesInSubtree(document.body);
+          scanShadowRoots(document.body);
         }
 
-        // Update badge
-        chrome.runtime.sendMessage({
-          action: "UPDATE_BADGE",
-          enabled: isEnabled,
-          count: blurRules.length,
-        }).catch(() => {});
+        chrome.runtime
+          .sendMessage({
+            action: "UPDATE_BADGE",
+            enabled: isEnabled,
+            count: blurRules.length,
+          })
+          .catch(() => {});
 
         sendResponse({ ok: true, counts: getMatchCounts() });
         break;
       }
 
       case "REMOVE_RULE": {
-        const removeRule = msg.text.toLowerCase();
-        blurRules = blurRules.filter((r) => r !== removeRule);
-        originalRules = originalRules.filter((r) => r.toLowerCase() !== removeRule);
+        const removeRule = String(msg.text || "").toLowerCase();
+        const nextOriginalRules = originalRules.filter((r) => r.toLowerCase() !== removeRule);
+        updateRules(
+          blurRules.filter((r) => r !== removeRule),
+          nextOriginalRules
+        );
 
         unblurRule(removeRule);
 
-        chrome.runtime.sendMessage({
-          action: "UPDATE_BADGE",
-          enabled: isEnabled,
-          count: blurRules.length,
-        }).catch(() => {});
+        chrome.runtime
+          .sendMessage({
+            action: "UPDATE_BADGE",
+            enabled: isEnabled,
+            count: blurRules.length,
+          })
+          .catch(() => {});
 
         sendResponse({ ok: true, counts: getMatchCounts() });
         break;
@@ -609,38 +633,41 @@
 
       case "TOGGLE_BLUR": {
         if (typeof msg.enabled === "boolean") {
-          isEnabled = msg.enabled;
+          setEnabledState(msg.enabled);
         } else {
-          isEnabled = !isEnabled;
+          setEnabledState(!isEnabled);
         }
 
         if (isEnabled) {
-          document.body.classList.remove(DISABLED_CLASS);
           fullScan();
         } else {
-          document.body.classList.add(DISABLED_CLASS);
+          // Restore page structure when disabled to avoid lingering wrappers.
+          clearAllBlurs();
         }
 
-        chrome.runtime.sendMessage({
-          action: "UPDATE_BADGE",
-          enabled: isEnabled,
-          count: blurRules.length,
-        }).catch(() => {});
+        chrome.runtime
+          .sendMessage({
+            action: "UPDATE_BADGE",
+            enabled: isEnabled,
+            count: blurRules.length,
+          })
+          .catch(() => {});
 
         sendResponse({ ok: true, enabled: isEnabled });
         break;
       }
 
       case "CLEAR_ALL": {
-        blurRules = [];
-        originalRules = [];
+        updateRules([], []);
         clearAllBlurs();
 
-        chrome.runtime.sendMessage({
-          action: "UPDATE_BADGE",
-          enabled: isEnabled,
-          count: 0,
-        }).catch(() => {});
+        chrome.runtime
+          .sendMessage({
+            action: "UPDATE_BADGE",
+            enabled: isEnabled,
+            count: 0,
+          })
+          .catch(() => {});
 
         sendResponse({ ok: true });
         break;
@@ -652,12 +679,7 @@
       }
 
       case "SET_DEEP_BLUR": {
-        isDeepBlur = msg.deep === true;
-        if (isDeepBlur) {
-          document.body.classList.add(DEEP_CLASS);
-        } else {
-          document.body.classList.remove(DEEP_CLASS);
-        }
+        setDeepBlurState(msg.deep === true);
         sendResponse({ ok: true, deep: isDeepBlur });
         break;
       }
@@ -666,7 +688,7 @@
         sendResponse({ ok: false, error: "Unknown action" });
     }
 
-    return true; // Keep sendResponse channel open for async
+    return true;
   });
 
   // ============================================================
@@ -675,47 +697,32 @@
 
   async function autoInit() {
     try {
-      // Get current domain
       const domain = window.location.hostname;
-      const key = `blurGuard_rules_${domain}`;
 
-      const data = await chrome.storage.local.get([key, "blurGuard_globalEnabled", "blurGuard_persistRules", "blurGuard_deepBlur"]);
+      const settings = await chrome.storage.local.get([
+        "blurGuard_globalEnabled",
+        "blurGuard_persistRules",
+        "blurGuard_deepBlur",
+      ]);
 
-      const savedRules = data[key] || [];
-      const globalEnabled = data.blurGuard_globalEnabled !== false; // default true
-      const persist = data.blurGuard_persistRules !== false; // default true
+      isPersistRules = settings.blurGuard_persistRules !== false;
+      const globalEnabled = settings.blurGuard_globalEnabled !== false;
+      const savedRules = await getRulesForDomain(domain);
 
-      // Apply deep blur setting
-      isDeepBlur = data.blurGuard_deepBlur === true;
-      if (isDeepBlur) {
-        document.body.classList.add(DEEP_CLASS);
-      } else {
-        document.body.classList.remove(DEEP_CLASS);
-      }
-
-      // If not persisting, don't load saved rules on fresh page load
-      // But we still keep them for runtime (the popup will overwrite anyway)
-      if (!persist) {
-        // Clear saved rules on a fresh page load (session-only mode)
-        // Check if this is a fresh load vs SPA navigation
-        if (!sessionStorage.getItem("blurGuard_sessionActive")) {
-          await chrome.storage.local.set({ [key]: [] });
-          sessionStorage.setItem("blurGuard_sessionActive", "true");
-          return;
-        }
-      }
+      setEnabledState(globalEnabled);
+      setDeepBlurState(settings.blurGuard_deepBlur === true);
+      updateRules(savedRules, savedRules);
 
       if (savedRules.length > 0 && globalEnabled) {
-        blurRules = savedRules.map((r) => r.toLowerCase());
-        originalRules = savedRules;
-        isEnabled = true;
         fullScan();
 
-        chrome.runtime.sendMessage({
-          action: "UPDATE_BADGE",
-          enabled: true,
-          count: blurRules.length,
-        }).catch(() => {});
+        chrome.runtime
+          .sendMessage({
+            action: "UPDATE_BADGE",
+            enabled: true,
+            count: blurRules.length,
+          })
+          .catch(() => {});
       }
     } catch (err) {
       console.warn("[Blur Guard] Auto-init error:", err);
@@ -723,38 +730,41 @@
   }
 
   // Listen for storage changes (sync across tabs)
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local") return;
-
+  chrome.storage.onChanged.addListener(async (changes, area) => {
     const domain = window.location.hostname;
     const key = `blurGuard_rules_${domain}`;
 
-    if (changes[key]) {
+    if (area === "local") {
+      if (changes.blurGuard_globalEnabled) {
+        setEnabledState(changes.blurGuard_globalEnabled.newValue !== false);
+        if (isEnabled) {
+          fullScan();
+        } else {
+          clearAllBlurs();
+        }
+      }
+
+      if (changes.blurGuard_deepBlur) {
+        setDeepBlurState(changes.blurGuard_deepBlur.newValue === true);
+      }
+
+      if (changes.blurGuard_persistRules) {
+        isPersistRules = changes.blurGuard_persistRules.newValue !== false;
+        const newRules = await getRulesForDomain(domain);
+        updateRules(newRules, newRules);
+        clearAllBlurs();
+        if (isEnabled) fullScan();
+      }
+    }
+
+    if ((area === "local" || area === "session") && changes[key]) {
+      const relevantChange = (area === "local" && isPersistRules) || (area === "session" && !isPersistRules);
+      if (!relevantChange) return;
+
       const newRules = changes[key].newValue || [];
-      blurRules = newRules.map((r) => r.toLowerCase());
-      originalRules = newRules;
+      updateRules(newRules, newRules);
       clearAllBlurs();
       if (isEnabled) fullScan();
-    }
-
-    if (changes.blurGuard_globalEnabled) {
-      isEnabled = changes.blurGuard_globalEnabled.newValue !== false;
-      if (isEnabled) {
-        document.body.classList.remove(DISABLED_CLASS);
-        fullScan();
-      } else {
-        document.body.classList.add(DISABLED_CLASS);
-      }
-    }
-
-    // Sync deep blur across tabs
-    if (changes.blurGuard_deepBlur) {
-      isDeepBlur = changes.blurGuard_deepBlur.newValue === true;
-      if (isDeepBlur) {
-        document.body.classList.add(DEEP_CLASS);
-      } else {
-        document.body.classList.remove(DEEP_CLASS);
-      }
     }
   });
 

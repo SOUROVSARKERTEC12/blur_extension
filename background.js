@@ -1,15 +1,14 @@
 /* ============================================================
-   Blur Guard — Background Service Worker
+   Blur Guard - Background Service Worker
    Handles install, keyboard shortcuts, and badge updates.
    ============================================================ */
 
 // --- On Install ---
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === "install") {
-    // Set default settings
     chrome.storage.local.set({
       blurGuard_globalEnabled: true,
-      blurGuard_persistRules: true, // default: persist across sessions
+      blurGuard_persistRules: true,
     });
     console.log("[Blur Guard] Extension installed. Defaults set.");
   }
@@ -24,7 +23,7 @@ chrome.commands.onCommand.addListener(async (command) => {
 
       chrome.tabs.sendMessage(tab.id, { action: "TOGGLE_BLUR" }, (response) => {
         if (chrome.runtime.lastError) {
-          console.warn("[Blur Guard] Could not toggle — content script not loaded on this page.");
+          console.warn("[Blur Guard] Could not toggle - content script not loaded on this page.");
           return;
         }
         updateBadge(tab.id, response?.enabled);
@@ -73,6 +72,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ domain: "" });
       }
     });
-    return true; // async sendResponse
+    return true;
   }
 });

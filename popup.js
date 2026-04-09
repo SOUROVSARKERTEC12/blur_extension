@@ -1,7 +1,7 @@
 /* ============================================================
-   Blur Guard — Popup Logic
+   Blur Guard - Popup Logic
    Manages blur rules, communicates with content script,
-   persists rules in chrome.storage.local.
+   and persists rules in local/session storage.
    ============================================================ */
 
 (function () {
@@ -24,14 +24,20 @@
 
   // --- Helpers ---
 
-  /** Storage key scoped to domain */
   function storageKey() {
     return `blurGuard_rules_${currentDomain}`;
   }
 
-  /** Show a small toast notification */
+  async function getRuleStorageArea() {
+    const data = await chrome.storage.local.get(["blurGuard_persistRules"]);
+    const persist = data.blurGuard_persistRules !== false;
+    if (!persist && chrome.storage.session) {
+      return chrome.storage.session;
+    }
+    return chrome.storage.local;
+  }
+
   function showToast(message, type = "success") {
-    // Remove existing toast
     const existing = document.querySelector(".toast");
     if (existing) existing.remove();
 
@@ -50,7 +56,6 @@
     }, 2000);
   }
 
-  /** Sanitize and validate input */
   function validateInput(text) {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -61,7 +66,6 @@
       showToast("Text is too long (max 500 chars)", "error");
       return null;
     }
-    // Check for duplicate (case-insensitive)
     if (rules.some((r) => r.toLowerCase() === trimmed.toLowerCase())) {
       showToast("This rule already exists", "error");
       return null;
@@ -69,7 +73,6 @@
     return trimmed;
   }
 
-  /** Send message to content script in the active tab */
   async function sendToContent(message) {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -90,31 +93,35 @@
     }
   }
 
-  /** Save rules to storage */
   async function saveRules() {
     const key = storageKey();
-    await chrome.storage.local.set({ [key]: rules });
+    const store = await getRuleStorageArea();
+    await store.set({ [key]: rules });
   }
 
-  /** Load rules from storage */
   async function loadRules() {
     const key = storageKey();
-    const data = await chrome.storage.local.get([key, "blurGuard_globalEnabled", "blurGuard_persistRules", "blurGuard_deepBlur"]);
-    rules = data[key] || [];
+    const settings = await chrome.storage.local.get([
+      "blurGuard_globalEnabled",
+      "blurGuard_persistRules",
+      "blurGuard_deepBlur",
+    ]);
 
-    // Load settings
-    if (typeof data.blurGuard_globalEnabled === "boolean") {
-      masterToggle.checked = data.blurGuard_globalEnabled;
+    if (typeof settings.blurGuard_globalEnabled === "boolean") {
+      masterToggle.checked = settings.blurGuard_globalEnabled;
     }
-    if (typeof data.blurGuard_persistRules === "boolean") {
-      persistToggle.checked = data.blurGuard_persistRules;
+    if (typeof settings.blurGuard_persistRules === "boolean") {
+      persistToggle.checked = settings.blurGuard_persistRules;
     }
-    if (typeof data.blurGuard_deepBlur === "boolean") {
-      deepBlurToggle.checked = data.blurGuard_deepBlur;
+    if (typeof settings.blurGuard_deepBlur === "boolean") {
+      deepBlurToggle.checked = settings.blurGuard_deepBlur;
     }
+
+    const store = await getRuleStorageArea();
+    const ruleData = await store.get([key]);
+    rules = ruleData[key] || [];
   }
 
-  /** Render the rule list */
   function renderRules(matchCounts = {}) {
     ruleListEl.innerHTML = "";
 
@@ -161,7 +168,6 @@
     matchCountEl.textContent = `${totalMatches} match${totalMatches !== 1 ? "es" : ""} found`;
   }
 
-  /** Request match counts from content script */
   async function refreshCounts() {
     const response = await sendToContent({ action: "GET_STATS" });
     renderRules(response?.counts || {});
@@ -182,7 +188,6 @@
 
     showToast(`"${validated}" added`);
 
-    // Small delay to let content script process, then refresh counts
     setTimeout(() => refreshCounts(), 150);
   }
 
@@ -212,11 +217,23 @@
   }
 
   async function togglePersist(persist) {
+    const key = storageKey();
+    const hasSessionStore = Boolean(chrome.storage.session);
+
     await chrome.storage.local.set({ blurGuard_persistRules: persist });
-    if (!persist) {
-      showToast("Rules will clear on browser restart");
-    } else {
+
+    if (persist) {
+      await chrome.storage.local.set({ [key]: rules });
+      if (hasSessionStore) {
+        await chrome.storage.session.remove([key]);
+      }
       showToast("Rules will persist across sessions");
+    } else {
+      if (hasSessionStore) {
+        await chrome.storage.session.set({ [key]: rules });
+      }
+      await chrome.storage.local.remove([key]);
+      showToast("Rules will clear on browser restart");
     }
   }
 
@@ -254,7 +271,6 @@
   // --- Initialization ---
 
   async function init() {
-    // Get current domain from background
     try {
       const response = await chrome.runtime.sendMessage({ action: "GET_ACTIVE_TAB_URL" });
       currentDomain = response?.domain || "unknown";
@@ -267,13 +283,14 @@
 
     await loadRules();
 
-    // Send all current rules to content script (in case page was loaded before popup opened)
-    await sendToContent({ action: "INIT_RULES", rules, enabled: masterToggle.checked, deep: deepBlurToggle.checked });
+    await sendToContent({
+      action: "INIT_RULES",
+      rules,
+      enabled: masterToggle.checked,
+      deep: deepBlurToggle.checked,
+    });
 
-    // Render with counts
     refreshCounts();
-
-    // Focus the input
     blurInput.focus();
   }
 
